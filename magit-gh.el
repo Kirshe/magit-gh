@@ -98,7 +98,7 @@ Set this variable before loading the package to use a custom key."
    ("a" "Actions (workflow runs)" magit-gh-actions)]
   ["Actions"
    ("c" "Checkout PR" magit-gh-pr-checkout)
-   ("w" "Create PR (web)" magit-gh-pr-create)
+   ("w" "Create PR" magit-gh-pr-create)
    ("v" "View PR in browser" magit-gh-pr-view)]
   ["Repository"
    ("i" "View repo info  (C-u: other repo)" magit-gh-repo-view)
@@ -605,7 +605,7 @@ and your recently merged PRs."
       (let ((default-directory (magit-gh--repo-dir)))
         (shell-command (format "gh pr view %d --web" number))))))
 
-(defun magit-gh-pr-create ()
+(defun magit-gh-pr-create-web ()
   "Create a pull request for the current branch, finishing on the web.
 Prompts for the base branch with the repository default pre-filled,
 then opens the GitHub PR creation page in the browser."
@@ -631,6 +631,213 @@ then opens the GitHub PR creation page in the browser."
             (message "PR creation opened in browser for %s → %s"
                      current-branch base)
           (user-error "Failed to create PR; see *magit-gh-output* buffer"))))))
+
+;;; PR Composition
+
+(defvar-local magit-gh-pr-compose--head nil
+  "Head branch, optionally qualified as USER:BRANCH.")
+
+(defvar-local magit-gh-pr-compose--base nil
+  "Base branch for the pull request.")
+
+(defvar-local magit-gh-pr-compose--draft nil
+  "Whether to create a draft pull request.")
+
+(defvar-local magit-gh-pr-compose--process nil
+  "Process submitting the pull request, or nil.")
+
+(defvar-local magit-gh-pr-compose--url nil
+  "URL of the successfully submitted pull request, or nil.")
+
+(defvar magit-gh-pr-compose-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "C-c C-c") #'magit-gh-pr-compose-submit)
+    (define-key map (kbd "C-c C-k") #'magit-gh-pr-compose-quit)
+    (define-key map (kbd "C-c C-b") #'magit-gh-pr-compose-set-base)
+    (define-key map (kbd "C-c C-h") #'magit-gh-pr-compose-set-head)
+    (define-key map (kbd "C-c C-d") #'magit-gh-pr-compose-toggle-draft)
+    map)
+  "Keymap for `magit-gh-pr-compose-mode'.")
+
+(defun magit-gh-pr-compose--header ()
+  "Return the composition buffer's header text."
+  (if magit-gh-pr-compose--url
+      (format "Created: %s" magit-gh-pr-compose--url)
+    (format "%s → %s%s | C-c C-c: submit, C-c C-k: quit%s"
+            magit-gh-pr-compose--head magit-gh-pr-compose--base
+            (if magit-gh-pr-compose--draft " [draft]" "")
+            (if (process-live-p magit-gh-pr-compose--process)
+                " [submitting]" ""))))
+
+(defun magit-gh-pr-compose--editable ()
+  "Signal an error if this composition cannot be changed or submitted."
+  (unless (derived-mode-p 'magit-gh-pr-compose-mode)
+    (user-error "Not in a PR composition buffer"))
+  (when magit-gh-pr-compose--url
+    (user-error "PR already created: %s" magit-gh-pr-compose--url))
+  (when (process-live-p magit-gh-pr-compose--process)
+    (user-error "PR submission is still running")))
+
+(defun magit-gh-pr-compose--kill-query ()
+  "Prevent killing a composition while its submission is running."
+  (if (process-live-p magit-gh-pr-compose--process)
+      (progn (message "PR submission is still running") nil)
+    t))
+
+(define-derived-mode magit-gh-pr-compose-mode text-mode "GH-Compose"
+  "Compose a pull request with its title on the first line.
+Separate the title from the Markdown description with a blank line.
+Use \\[magit-gh-pr-compose-submit] to submit and
+\\[magit-gh-pr-compose-quit] to quit while preserving the buffer."
+  (setq-local header-line-format '(:eval (magit-gh-pr-compose--header)))
+  (add-hook 'kill-buffer-query-functions
+            #'magit-gh-pr-compose--kill-query nil t))
+
+(defun magit-gh-pr-compose-set-base (base)
+  "Set the pull request's BASE branch."
+  (interactive (list (read-string "Base branch: " magit-gh-pr-compose--base)))
+  (magit-gh-pr-compose--editable)
+  (when (string-empty-p (string-trim base))
+    (user-error "Base branch is required"))
+  (setq magit-gh-pr-compose--base (string-trim base))
+  (force-mode-line-update))
+
+(defun magit-gh-pr-compose-set-head (head)
+  "Set the pull request's HEAD branch, optionally as USER:BRANCH."
+  (interactive (list (read-string "Head branch (or user:branch): "
+                                 magit-gh-pr-compose--head)))
+  (magit-gh-pr-compose--editable)
+  (when (string-empty-p (string-trim head))
+    (user-error "Head branch is required"))
+  (setq magit-gh-pr-compose--head (string-trim head))
+  (force-mode-line-update))
+
+(defun magit-gh-pr-compose-toggle-draft ()
+  "Toggle whether this pull request is a draft."
+  (interactive)
+  (magit-gh-pr-compose--editable)
+  (setq magit-gh-pr-compose--draft (not magit-gh-pr-compose--draft))
+  (force-mode-line-update))
+
+(defun magit-gh-pr-compose-quit ()
+  "Quit the window, preserving the composition buffer for later."
+  (interactive)
+  (quit-window))
+
+(defun magit-gh-pr-compose--template ()
+  "Read a conventional pull request template in the current repository."
+  (let ((file (cl-loop for name in '(".github/pull_request_template.md"
+                                   ".github/PULL_REQUEST_TEMPLATE.md"
+                                   "pull_request_template.md"
+                                   "PULL_REQUEST_TEMPLATE.md"
+                                   "docs/pull_request_template.md"
+                                   "docs/PULL_REQUEST_TEMPLATE.md")
+                       when (file-readable-p name) return name)))
+    (when file
+      (with-temp-buffer
+        (insert-file-contents file)
+        (buffer-string)))))
+
+(defun magit-gh-pr-create ()
+  "Compose a pull request for the current branch entirely in Emacs.
+Push the branch first using Magit.  Submission uses an explicit head
+branch so gh never prompts to push or fork.  To use the browser-based
+workflow instead, invoke `magit-gh-pr-create-web'."
+  (interactive)
+  (magit-gh--check-gh)
+  (let* ((repo-dir (magit-gh--repo-dir))
+         (default-directory repo-dir)
+         (head (magit-get-current-branch)))
+    (unless head
+      (user-error "Not on any branch (detached HEAD)"))
+    (let ((buffer (get-buffer-create
+                   (format "*magit-gh: Create PR %s (%s)*"
+                           head (directory-file-name default-directory)))))
+      (with-current-buffer buffer
+        (unless (derived-mode-p 'magit-gh-pr-compose-mode)
+          (setq-local default-directory repo-dir)
+          (let* ((base (completing-read
+                        (format "Create PR: %s → " head)
+                        (magit-list-branch-names) nil nil
+                        (magit-gh--default-branch)))
+                 (title (magit-git-string "log" "-1" "--format=%s"))
+                 (body (magit-gh-pr-compose--template)))
+            (setq base (string-trim base))
+            (when (or (string-empty-p base) (equal base head))
+              (user-error "Choose a nonempty base different from the head branch"))
+            (magit-gh-pr-compose-mode)
+            (setq magit-gh-pr-compose--head head
+                  magit-gh-pr-compose--base base)
+            (insert (or title "") "\n\n" (or body ""))
+            (goto-char (point-min)))))
+      (pop-to-buffer buffer))))
+
+(defun magit-gh-pr-compose-submit ()
+  "Submit the current composition asynchronously using gh.
+Keep the composition editable on failure.  On success, retain the
+submitted text as read-only and display the resulting URL."
+  (interactive)
+  (magit-gh-pr-compose--editable)
+  (magit-gh--check-gh)
+  (when (equal magit-gh-pr-compose--head magit-gh-pr-compose--base)
+    (user-error "Head and base branch cannot be the same"))
+  (let* ((text (save-restriction (widen) (buffer-substring-no-properties
+                                         (point-min) (point-max))))
+         (newline (string-match "\n" text))
+         (title (string-trim (substring text 0 newline)))
+         (body (if newline (string-trim-left (substring text (1+ newline)) "\n+") ""))
+         (source (current-buffer))
+         (output nil)
+         (process-environment (cons "GH_PROMPT_DISABLED=1"
+                                    (cons "NO_COLOR=1" process-environment))))
+    (when (string-empty-p title)
+      (user-error "PR title must not be empty"))
+    (setq output (generate-new-buffer "*magit-gh: PR creation*"))
+    (condition-case err
+        (progn
+          (setq buffer-read-only t
+                magit-gh-pr-compose--process
+                (make-process
+                 :name "magit-gh-pr-create" :buffer output :stderr output
+                 :connection-type 'pipe :coding 'utf-8-unix :noquery t
+                 :command (append (list "gh" "pr" "create"
+                                        "--head" magit-gh-pr-compose--head
+                                        "--base" magit-gh-pr-compose--base
+                                        "--title" title "--body-file" "-")
+                                  (when magit-gh-pr-compose--draft '("--draft")))
+                 :sentinel
+                 (lambda (process _event)
+                   (when (memq (process-status process) '(exit signal))
+                     (let* ((success (and (eq (process-status process) 'exit)
+                                          (zerop (process-exit-status process))))
+                            (result (when (buffer-live-p output)
+                                      (with-current-buffer output
+                                        (buffer-string))))
+                            (url (and result
+                                      (string-match "https?://[^[:space:]]+/pull/[0-9]+" result)
+                                      (match-string 0 result))))
+                       (when (buffer-live-p source)
+                         (with-current-buffer source
+                           (setq magit-gh-pr-compose--process nil
+                                 magit-gh-pr-compose--url (and success (or url "Submitted"))
+                                 buffer-read-only success)
+                           (when success (set-buffer-modified-p nil))
+                           (force-mode-line-update)))
+                       (when (buffer-live-p output)
+                         (with-current-buffer output (special-mode))
+                         (display-buffer output))
+                       (message "%s"
+                                (if success
+                                    (format "PR created: %s" (or url "see output buffer"))
+                                  "PR creation failed; draft preserved. See PR creation output.")))))))
+          (process-send-string magit-gh-pr-compose--process body)
+          (process-send-eof magit-gh-pr-compose--process)
+          (force-mode-line-update))
+      (error
+       (when (process-live-p magit-gh-pr-compose--process)
+         (delete-process magit-gh-pr-compose--process))
+       (setq magit-gh-pr-compose--process nil buffer-read-only nil)
+       (signal (car err) (cdr err))))))
 
 ;;; PR Checks Buffer Mode
 
