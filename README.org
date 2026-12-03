@@ -13,7 +13,7 @@ Features include:
   - GitHub Actions workflow runs with status, workflow, branch, and event info
   - View a PR diff in a dedicated buffer
   - Checkout a PR branch with a single keystroke
-  - Create a new pull request (opens GitHub in the browser)
+  - Compose and submit a pull request in Emacs, including draft PRs
   - View a PR in the browser
   - View repository information in a dedicated buffer
   - List an owner's repositories
@@ -113,7 +113,7 @@ magit-gh
 │   └── a  Actions (workflow runs)
 ├── Actions
 │   ├── c  Checkout PR
-│   ├── w  Create PR (web)
+│   ├── w  Create PR
 │   └── v  View PR in browser
 └── Repository
     ├── i  View repo info
@@ -123,6 +123,39 @@ magit-gh
     ├── n  New repo
     └── S  Sync repo
 #+end_example
+
+** Creating a Pull Request
+
+Push your branch using Magit, then press ~, w~ (or run
+~M-x magit-gh-pr-create~). Choose the base branch to open a composition
+buffer. The first line is the title; after a blank line, write the
+Markdown description. The title defaults to the latest commit's subject.
+A conventional =pull_request_template.md= or =PULL_REQUEST_TEMPLATE.md=
+in =.github/=, the repository root, or =docs/= supplies the initial body,
+in that order. Multiple-template directories are not selected automatically.
+
+| Key         | Action                                     |
+|-------------+--------------------------------------------|
+| =C-c C-c=   | Submit the PR                              |
+| =C-c C-b=   | Change the base branch                     |
+| =C-c C-h=   | Change the head branch (or =user:branch=)   |
+| =C-c C-d=   | Toggle draft status                        |
+| =C-c C-k=   | Quit the window, keeping your composition   |
+
+Submission runs asynchronously through =gh pr create=, using your existing
+=gh= authentication. An explicit head branch prevents =gh= from prompting
+to push or fork: push first, and use =user:branch= for a fork if needed.
+The header shows the head, base, and draft status.
+
+While submission runs, the composition is read-only to prevent edits or
+duplicate submissions. On failure it becomes editable again, retaining
+your text; inspect the output buffer, resolve the error, then retry with
+=C-c C-c=. On success, the composition buffer closes and the output
+shows the PR URL. No browser is opened.
+
+Invoking the command again for the same repository and branch resumes
+any unfinished composition. Kill that buffer to start a fresh composition.
+To use the previous browser workflow, run ~M-x magit-gh-pr-create-web~.
 
 ** PR List Buffer
 
@@ -257,5 +290,18 @@ Notes:
 Contributions are welcome! If you'd like to help integrate additional ~gh~ CLI commands or improve existing functionality, please open a pull request.
 
 Before submitting a PR, please keep in mind that this package is intended to extend Magit with useful GitHub CLI functionality -- not to duplicate what Magit already provides. If you're unsure whether a command is a good fit, feel free to open an issue to discuss it first.
+
+Run the PR composition tests from the checkout with dependencies installed
+in your normal =package.el= directory:
+
+#+begin_src sh
+emacs -Q --batch \
+  --eval '(progn (require (quote package)) (package-initialize))' \
+  -L . -l test/magit-gh-pr-compose-test.el \
+  -f ert-run-tests-batch-and-exit
+#+end_src
+
+These tests use a temporary fake =gh= executable; they do not contact
+GitHub or create real pull requests.
 
 To report bugs or request features, please use the [[https://github.com/jonathanchu/magit-gh/issues][GitHub issue tracker]].
