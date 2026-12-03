@@ -150,11 +150,11 @@ The header shows the head, base, and draft status.
 While submission runs, the composition is read-only to prevent edits or
 duplicate submissions. On failure it becomes editable again, retaining
 your text; inspect the output buffer, resolve the error, then retry with
-=C-c C-c=. On success, the output and header show the PR URL and the
-submitted composition remains read-only. No browser is opened.
+=C-c C-c=. On success, the composition buffer closes and the output
+shows the PR URL. No browser is opened.
 
 Invoking the command again for the same repository and branch resumes
-the existing buffer. Kill that buffer to start a fresh composition.
+any unfinished composition. Kill that buffer to start a fresh composition.
 To use the previous browser workflow, run ~M-x magit-gh-pr-create-web~.
 
 ** PR List Buffer

@@ -774,8 +774,8 @@ workflow instead, invoke `magit-gh-pr-create-web'."
 
 (defun magit-gh-pr-compose-submit ()
   "Submit the current composition asynchronously using gh.
-Keep the composition editable on failure.  On success, retain the
-submitted text as read-only and display the resulting URL."
+Keep the composition editable on failure.  On success, close the
+composition buffer and display the resulting URL."
   (interactive)
   (magit-gh-pr-compose--editable)
   (magit-gh--check-gh)
@@ -822,7 +822,11 @@ submitted text as read-only and display the resulting URL."
                                  magit-gh-pr-compose--url (and success (or url "Submitted"))
                                  buffer-read-only success)
                            (when success (set-buffer-modified-p nil))
-                           (force-mode-line-update)))
+                           (force-mode-line-update))
+                         (when success
+                           (dolist (window (get-buffer-window-list source nil t))
+                             (quit-window nil window))
+                           (kill-buffer source)))
                        (when (buffer-live-p output)
                          (with-current-buffer output (special-mode))
                          (display-buffer output))
